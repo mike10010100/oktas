@@ -26,17 +26,21 @@ import {
   computeBestDryWindow,
 } from '../providers/airColumnPhysics';
 import {
+  ENSEMBLE_MODEL_SPECS,
   fetchAiEnsembleForecast,
   formatEnsembleScenarioText,
   getCachedAiEnsemble,
+  selectModelStatsForDay,
 } from '../providers/aiEnsemble';
 import type { PrecipEtaSummary } from '../providers/precipEta';
 import { compassFromDeg, describeWmoCode } from '../providers/weather';
 import { formatPressure } from '../providers/wind';
+import { handleRadioGroupKeyDown } from '../utils/a11y';
 import { AirColumnCard } from './AirColumnCard';
 import type {
   AiEnsembleDay,
   AiEnsembleForecast,
+  EnsembleModelFilter,
   NwsForecastPeriod,
   PointWeather,
   RadarStation,
@@ -61,7 +65,7 @@ interface LocationDrawerProps {
   onOpenAlert: (alert: WeatherAlertFeature) => void;
 }
 
-type DrawerTab = '24h' | '5day';
+type DrawerTab = '24h' | '10day';
 
 function fmtTemp(c: number, units: UnitsSystem): string {
   return units === 'imperial'
@@ -173,6 +177,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
 
   const [expanded, setExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<DrawerTab>('24h');
+  const [modelFilter, setModelFilter] = useState<EnsembleModelFilter>('all');
   const [expandedDayDate, setExpandedDayDate] = useState<string | null>(null);
   const [ensemble, setEnsemble] = useState<AiEnsembleForecast | null>(null);
   const [ensembleLoading, setEnsembleLoading] = useState(false);
@@ -228,9 +233,9 @@ export function LocationDrawer(props: LocationDrawerProps) {
     }
   }, [weather?.lat, weather?.lon, airColumnAnalysis?.suggestedHourIdx]);
 
-  // Lazy-fetch Google DeepMind WeatherNext 2 (64) + ECMWF AIFS (51) ONLY when user views 5-Day AI tab
+  // Lazy-fetch 10-Day 6-Model Global Ensemble (Euro IFS + Euro AIFS + WeatherNext 2 + GFS + ICON + GEM) ONLY when user opens 10-Day tab
   useEffect(() => {
-    if (!weather || activeTab !== '5day') return;
+    if (!weather || activeTab !== '10day') return;
     const cached = getCachedAiEnsemble(weather.lat, weather.lon);
     if (cached) {
       setEnsemble(cached);
@@ -306,8 +311,8 @@ export function LocationDrawer(props: LocationDrawerProps) {
     };
   }, [weather?.hourly]);
 
-  // Common 5-day temperature axis bounds (including AI p10-p90 spread when loaded!)
-  const fiveDayRange = useMemo(() => {
+  // Common 10-day temperature axis bounds (tracks selected model or full 6-model consensus p10–p90!)
+  const tenDayRange = useMemo(() => {
     const daily = weather?.daily ?? [];
     const ensByDate = new Map<string, AiEnsembleDay>();
     if (ensemble) {
@@ -316,26 +321,33 @@ export function LocationDrawer(props: LocationDrawerProps) {
     let minC = Infinity;
     let maxC = -Infinity;
     for (const d of daily) {
-      minC = Math.min(minC, d.tempMinC);
-      maxC = Math.max(maxC, d.tempMaxC);
       const ai = ensByDate.get(d.date);
-      if (ai) {
-        minC = Math.min(minC, ai.tempMinC.p10);
-        maxC = Math.max(maxC, ai.tempMaxC.p90);
+      const sel = selectModelStatsForDay(ai, modelFilter);
+      if (sel) {
+        minC = Math.min(minC, sel.tempMinC.p10);
+        maxC = Math.max(maxC, sel.tempMaxC.p90);
+      } else {
+        minC = Math.min(minC, d.tempMinC);
+        maxC = Math.max(maxC, d.tempMaxC);
       }
     }
     if (!Number.isFinite(minC) || !Number.isFinite(maxC)) {
       return { minC: 0, spanC: 10, ensByDate };
     }
     return { minC, spanC: Math.max(2, maxC - minC), ensByDate };
-  }, [weather?.daily, ensemble]);
+  }, [weather?.daily, ensemble, modelFilter]);
 
   if (!weather && !loading && !error) return null;
 
   const DRAWER_TABS: Array<{ id: DrawerTab; label: string }> = [
     { id: '24h', label: 'Now · 24h' },
-    { id: '5day', label: '5-Day · AI' },
+    { id: '10day', label: '10-Day · Models' },
   ];
+
+  const activeModelSpec =
+    modelFilter === 'all'
+      ? null
+      : (ENSEMBLE_MODEL_SPECS.find((m) => m.id === modelFilter) ?? null);
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const curIdx = DRAWER_TABS.findIndex((t) => t.id === activeTab);
@@ -459,7 +471,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
       {loading && (
         <div className="drawer-loading">
           <Loader2 size={18} className="spin" aria-hidden="true" />
-          <span>Fetching live observations &amp; 5-day forecast…</span>
+          <span>Fetching live observations &amp; 10-day forecast…</span>
         </div>
       )}
 
@@ -573,7 +585,7 @@ export function LocationDrawer(props: LocationDrawerProps) {
                 className="drawer-tab-btn"
                 onClick={() => setActiveTab(tab.id)}
               >
-                {tab.id === '5day' && <Sparkles size={12} aria-hidden="true" />}
+                {tab.id === '10day' && <Sparkles size={12} aria-hidden="true" />}
                 <span>{tab.label}</span>
               </button>
             ))}
@@ -833,104 +845,167 @@ export function LocationDrawer(props: LocationDrawerProps) {
             </div>
           </div>
 
-          {/* Tab Panel 2: 5-Day Forecast + 115-Member WeatherNext 2 & ECMWF AIFS AI Consensus */}
+          {/* Tab Panel 2: Global 10-Day Forecast + 258-Run Multi-Model Consensus (Euro IFS/AIFS, WeatherNext 2, GFS, ICON, GEM) */}
           <div
             role="tabpanel"
-            aria-labelledby="baric-drawer-tab-5day"
-            hidden={activeTab !== '5day'}
+            aria-labelledby="baric-drawer-tab-10day"
+            hidden={activeTab !== '10day'}
           >
             <div className="drawer-tab-content">
-              {/* Multi-Model AI Consensus Summary Banner */}
+              {/* Global Multi-Model Consensus Summary Banner + Interactive Model Switcher */}
               <div className="ai-consensus-card" aria-live="polite">
                 <div className="ai-consensus-head">
                   <span className="ai-consensus-title">
                     <Sparkles size={13} className="accent" aria-hidden="true" />
                     <span>
-                      {ensemble
-                        ? `${ensemble.totalMembers}-Run AI Consensus`
-                        : 'AI Ensemble Consensus'}
+                      {activeModelSpec && ensemble
+                        ? `${activeModelSpec.label} (${ensemble.modelCounts[activeModelSpec.id] ?? 0} runs)`
+                        : ensemble
+                          ? `${ensemble.totalMembers}-Run Global Consensus`
+                          : 'Global Multi-Model Ensemble'}
                     </span>
                   </span>
                   {ensemble && (
                     <span className="ai-model-chip">
-                      WN2 {ensemble.wn2Members} + AIFS {ensemble.aifsMembers}
+                      {activeModelSpec
+                        ? activeModelSpec.kind === 'ai'
+                          ? 'AI Model'
+                          : 'Physics'
+                        : `${ensemble.modelCount} Global Models`}
                     </span>
                   )}
                 </div>
                 {ensembleLoading ? (
                   <div className="ai-consensus-loading">
                     <Loader2 size={13} className="spin" aria-hidden="true" />
-                    <span>Analyzing 64 WeatherNext 2 + 51 ECMWF AIFS trajectories…</span>
+                    <span>Analyzing 258 Euro IFS/AIFS, WeatherNext 2, GFS, ICON &amp; GEM runs…</span>
                   </div>
                 ) : ensemble ? (
-                  <p className="ai-consensus-headline">{ensemble.headline}</p>
+                  <>
+                    <p className="ai-consensus-headline">
+                      {activeModelSpec
+                        ? `Showing 10-day ${activeModelSpec.label} median & p10–p90 spread${
+                            activeModelSpec.id === 'icon' ? ' (DWD ICON runs through Day 7).' : '.'
+                          }`
+                        : ensemble.headline}
+                    </p>
+                    <div
+                      className="model-filter-bar"
+                      role="radiogroup"
+                      aria-label="Forecast ensemble model filter"
+                      onKeyDown={handleRadioGroupKeyDown}
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={modelFilter === 'all'}
+                        className={`model-filter-pill ${modelFilter === 'all' ? 'is-active' : ''}`}
+                        onClick={() => setModelFilter('all')}
+                      >
+                        <span>All</span>
+                        <span className="model-pill-cnt">{ensemble.totalMembers}</span>
+                      </button>
+                      {ENSEMBLE_MODEL_SPECS.map((spec) => {
+                        const cnt = ensemble.modelCounts[spec.id] ?? 0;
+                        if (cnt === 0) return null;
+                        return (
+                          <button
+                            key={spec.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={modelFilter === spec.id}
+                            className={`model-filter-pill ${modelFilter === spec.id ? 'is-active' : ''}`}
+                            title={`${spec.label} (${cnt} ${spec.kind === 'ai' ? 'AI' : 'physics'} ensemble members)`}
+                            onClick={() => setModelFilter(spec.id)}
+                          >
+                            <span>{spec.shortLabel}</span>
+                            <span className="model-pill-cnt">{cnt}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
                 ) : ensembleFailed ? (
                   <p className="ai-consensus-headline is-muted">
-                    Showing 5-day forecast (AI ensemble temporarily unavailable).
+                    Showing 10-day forecast (multi-model ensemble temporarily unavailable).
                   </p>
                 ) : (
                   <p className="ai-consensus-headline is-muted">
-                    Loading Google DeepMind WeatherNext 2 &amp; ECMWF AIFS spread…
+                    Loading Euro IFS, Euro AIFS, WeatherNext 2, GFS, ICON &amp; GEM spread…
                   </p>
                 )}
               </div>
 
-              {/* 5-Day Interactive Rows with p10–p90 AI Uncertainty Bars */}
+              {/* 10-Day Interactive Rows with p10–p90 Multi-Model Uncertainty Bars */}
               {weather.daily && weather.daily.length > 0 ? (
                 <div className="five-day-list">
                   {weather.daily.map((day, idx) => {
-                    const ai = fiveDayRange.ensByDate.get(day.date);
+                    const ai = tenDayRange.ensByDate.get(day.date);
+                    const sel = selectModelStatsForDay(ai, modelFilter);
+                    const modelUnavailableForDay = Boolean(
+                      ai && modelFilter !== 'all' && !sel,
+                    );
                     const isOpen = expandedDayDate === day.date;
                     const { short, sub } = formatDayHeading(day.date, idx);
                     const nwsDayPeriods = matchNwsPeriodsForDate(weather.nwsPeriods, day.date);
 
-                    // Use AI median when available for consensus bar, anchored by p10..p90 whiskers
-                    const lowC = ai ? ai.tempMinC.p50 : day.tempMinC;
-                    const highC = ai ? ai.tempMaxC.p50 : day.tempMaxC;
+                    // Use selected model (or full 6-model consensus) median + p10..p90 whiskers
+                    const lowC = sel ? sel.tempMinC.p50 : day.tempMinC;
+                    const highC = sel ? sel.tempMaxC.p50 : day.tempMaxC;
                     const barLeftPct = Math.max(
                       0,
-                      Math.min(100, ((lowC - fiveDayRange.minC) / fiveDayRange.spanC) * 100),
+                      Math.min(100, ((lowC - tenDayRange.minC) / tenDayRange.spanC) * 100),
                     );
                     const barRightPct = Math.max(
                       barLeftPct + 4,
-                      Math.min(100, ((highC - fiveDayRange.minC) / fiveDayRange.spanC) * 100),
+                      Math.min(100, ((highC - tenDayRange.minC) / tenDayRange.spanC) * 100),
                     );
-                    const p10LeftPct = ai
+                    const p10LeftPct = sel
                       ? Math.max(
                           0,
                           Math.min(
                             100,
-                            ((ai.tempMinC.p10 - fiveDayRange.minC) / fiveDayRange.spanC) * 100,
+                            ((sel.tempMinC.p10 - tenDayRange.minC) / tenDayRange.spanC) * 100,
                           ),
                         )
                       : barLeftPct;
-                    const p90RightPct = ai
+                    const p90RightPct = sel
                       ? Math.max(
                           barRightPct,
                           Math.min(
                             100,
-                            ((ai.tempMaxC.p90 - fiveDayRange.minC) / fiveDayRange.spanC) * 100,
+                            ((sel.tempMaxC.p90 - tenDayRange.minC) / tenDayRange.spanC) * 100,
                           ),
                         )
                       : barRightPct;
 
-                    const precipPct = ai
-                      ? Math.max(day.precipProbMax, ai.wetPct)
+                    const precipPct = sel
+                      ? modelFilter === 'all'
+                        ? Math.max(day.precipProbMax, sel.wetPct)
+                        : sel.wetPct
                       : day.precipProbMax;
-                    const snowFlag =
-                      day.snowfallSumCm >= 0.3 || (ai != null && ai.snowPct >= 20);
+                    const snowFlag = sel
+                      ? sel.snowPct >= 20
+                      : day.snowfallSumCm >= 0.3;
                     const splitBadge =
-                      ai?.scenario && ai.scenario.kind !== 'high-confidence'
+                      modelFilter === 'all' &&
+                      ai?.scenario &&
+                      ai.scenario.kind !== 'high-confidence'
                         ? ai.scenario
                         : null;
                     const scenarioText = ai ? formatEnsembleScenarioText(ai, units) : null;
+                    const availableModels = ai
+                      ? ENSEMBLE_MODEL_SPECS.map((spec) => ai.models[spec.id]).filter(
+                          (m): m is NonNullable<typeof m> => Boolean(m && m.memberCount > 0),
+                        )
+                      : [];
 
                     return (
                       <div
                         key={day.date}
                         className={`five-day-item ${isOpen ? 'is-open' : ''} ${
                           splitBadge ? `has-${splitBadge.kind}` : ''
-                        }`}
+                        } ${modelUnavailableForDay ? 'is-model-ended' : ''}`}
                       >
                         <button
                           type="button"
@@ -946,7 +1021,11 @@ export function LocationDrawer(props: LocationDrawerProps) {
                           </div>
 
                           <div className="five-day-precip-col">
-                            {precipPct >= 15 ? (
+                            {modelUnavailableForDay ? (
+                              <span className="five-day-dry-label">
+                                {activeModelSpec?.shortLabel ?? 'Model'} 7d
+                              </span>
+                            ) : precipPct >= 15 ? (
                               <span
                                 className={`five-day-precip-pill ${
                                   snowFlag ? 'is-snow' : 'is-rain'
@@ -972,12 +1051,12 @@ export function LocationDrawer(props: LocationDrawerProps) {
                               className="five-day-range-track"
                               aria-hidden="true"
                               title={
-                                ai
-                                  ? `AI p10–p90 spread: Low ${fmtTemp(ai.tempMinC.p10, units)}–${fmtTemp(ai.tempMinC.p90, units)}, High ${fmtTemp(ai.tempMaxC.p10, units)}–${fmtTemp(ai.tempMaxC.p90, units)}`
+                                sel
+                                  ? `p10–p90 spread (${sel.memberCount} runs): Low ${fmtTemp(sel.tempMinC.p10, units)}–${fmtTemp(sel.tempMinC.p90, units)}, High ${fmtTemp(sel.tempMaxC.p10, units)}–${fmtTemp(sel.tempMaxC.p90, units)}`
                                   : undefined
                               }
                             >
-                              {ai && (
+                              {sel && (
                                 <span
                                   className="five-day-range-whisker"
                                   style={{
@@ -1015,18 +1094,20 @@ export function LocationDrawer(props: LocationDrawerProps) {
                                 ? `${splitBadge.snowPct}% snow · ${splitBadge.rainPct}% rain`
                                 : splitBadge.kind === 'track-split'
                                   ? `${splitBadge.wetPct}% wet · ${splitBadge.dryPct}% dry`
-                                  : 'Tap to compare WN2 vs AIFS'}
+                                  : splitBadge.divergence
+                                    ? `${splitBadge.divergence.highLabel} vs ${splitBadge.divergence.lowLabel}`
+                                    : 'Tap to compare models'}
                             </span>
                           </div>
                         )}
 
-                        {/* Expanded Deep AI Ensemble + Official NWS Breakdown */}
+                        {/* Expanded Multi-Model Ensemble + Side-by-Side Comparison + NWS Text */}
                         {isOpen && (
                           <div className="five-day-detail">
                             <div className="five-day-detail-top">
                               <span className="five-day-cond-text">
                                 {describeWmoCode(day.weatherCode)} · Wind up to{' '}
-                                {fmtWind(ai ? ai.windMaxKmh.p50 : day.windMaxKmh, units)}
+                                {fmtWind(sel ? sel.windMaxKmh.p50 : day.windMaxKmh, units)}
                               </span>
                               {ai && (
                                 <span className={`ai-conf-pill is-${ai.confidence}`}>
@@ -1051,72 +1132,70 @@ export function LocationDrawer(props: LocationDrawerProps) {
 
                             {ai && (
                               <>
-                                <div className="ai-spread-grid">
-                                  <div className="ai-spread-box">
-                                    <span className="ai-spread-lbl">High (p10–p90)</span>
-                                    <strong className="ai-spread-val">
-                                      {fmtTemp(ai.tempMaxC.p10, units)} –{' '}
-                                      {fmtTemp(ai.tempMaxC.p90, units)}
-                                    </strong>
+                                {sel && (
+                                  <div className="ai-spread-grid">
+                                    <div className="ai-spread-box">
+                                      <span className="ai-spread-lbl">High (p10–p90)</span>
+                                      <strong className="ai-spread-val">
+                                        {fmtTemp(sel.tempMaxC.p10, units)} –{' '}
+                                        {fmtTemp(sel.tempMaxC.p90, units)}
+                                      </strong>
+                                    </div>
+                                    <div className="ai-spread-box">
+                                      <span className="ai-spread-lbl">Low (p10–p90)</span>
+                                      <strong className="ai-spread-val">
+                                        {fmtTemp(sel.tempMinC.p10, units)} –{' '}
+                                        {fmtTemp(sel.tempMinC.p90, units)}
+                                      </strong>
+                                    </div>
+                                    <div className="ai-spread-box">
+                                      <span className="ai-spread-lbl">Precip (p10–p90)</span>
+                                      <strong className="ai-spread-val">
+                                        {fmtLiquid(sel.precipMm.p10, units)} –{' '}
+                                        {fmtLiquid(sel.precipMm.p90, units)}
+                                      </strong>
+                                    </div>
+                                    <div className="ai-spread-box">
+                                      <span className="ai-spread-lbl">Snow Chance</span>
+                                      <strong className="ai-spread-val">
+                                        {sel.snowPct > 0
+                                          ? `${sel.snowPct}% (p90 ${fmtSnow(sel.snowCm.p90, units)})`
+                                          : '0%'}
+                                      </strong>
+                                    </div>
                                   </div>
-                                  <div className="ai-spread-box">
-                                    <span className="ai-spread-lbl">Low (p10–p90)</span>
-                                    <strong className="ai-spread-val">
-                                      {fmtTemp(ai.tempMinC.p10, units)} –{' '}
-                                      {fmtTemp(ai.tempMinC.p90, units)}
-                                    </strong>
-                                  </div>
-                                  <div className="ai-spread-box">
-                                    <span className="ai-spread-lbl">Precip (p10–p90)</span>
-                                    <strong className="ai-spread-val">
-                                      {fmtLiquid(ai.precipMm.p10, units)} –{' '}
-                                      {fmtLiquid(ai.precipMm.p90, units)}
-                                    </strong>
-                                  </div>
-                                  <div className="ai-spread-box">
-                                    <span className="ai-spread-lbl">Snow Chance</span>
-                                    <strong className="ai-spread-val">
-                                      {ai.snowPct > 0
-                                        ? `${ai.snowPct}% (p90 ${fmtSnow(ai.snowCm.p90, units)})`
-                                        : '0%'}
-                                    </strong>
-                                  </div>
-                                </div>
+                                )}
 
-                                <div className="ai-model-compare">
-                                  <div className="ai-model-row">
-                                    <span className="ai-model-name">
-                                      WeatherNext 2 ({ai.wn2MemberCount})
-                                    </span>
-                                    <span className="ai-model-nums">
-                                      {ai.wn2.tempMaxC != null
-                                        ? `${fmtTemp(ai.wn2.tempMaxC, units)} / ${fmtTemp(ai.wn2.tempMinC ?? day.tempMinC, units)}`
-                                        : '—'}
-                                      {ai.wn2.precipMm != null && ai.wn2.precipMm >= 0.3
-                                        ? ` · ${fmtLiquid(ai.wn2.precipMm, units)}`
-                                        : ' · Dry'}
-                                      {ai.wn2.snowCm != null && ai.wn2.snowCm >= 0.5
-                                        ? ` (${fmtSnow(ai.wn2.snowCm, units)}❄)`
-                                        : ''}
-                                    </span>
+                                {availableModels.length > 0 && (
+                                  <div className="ai-model-compare">
+                                    {availableModels.map((m) => (
+                                      <div
+                                        key={m.id}
+                                        className={`ai-model-row ${
+                                          modelFilter === m.id ? 'is-selected' : ''
+                                        }`}
+                                      >
+                                        <span className="ai-model-name">
+                                          <span>{m.label}</span>
+                                          <span className={`ai-model-kind is-${m.kind}`}>
+                                            {m.kind === 'ai' ? 'AI' : 'PHYS'}
+                                          </span>
+                                          <span className="ai-model-cnt">({m.memberCount})</span>
+                                        </span>
+                                        <span className="ai-model-nums">
+                                          {fmtTemp(m.tempMaxC.p50, units)} /{' '}
+                                          {fmtTemp(m.tempMinC.p50, units)}
+                                          {m.precipMm.p50 >= 0.3
+                                            ? ` · ${fmtLiquid(m.precipMm.p50, units)}`
+                                            : ' · Dry'}
+                                          {m.snowCm.p50 >= 0.5
+                                            ? ` (${fmtSnow(m.snowCm.p50, units)}❄)`
+                                            : ''}
+                                        </span>
+                                      </div>
+                                    ))}
                                   </div>
-                                  <div className="ai-model-row">
-                                    <span className="ai-model-name">
-                                      ECMWF AIFS ({ai.aifsMemberCount})
-                                    </span>
-                                    <span className="ai-model-nums">
-                                      {ai.aifs.tempMaxC != null
-                                        ? `${fmtTemp(ai.aifs.tempMaxC, units)} / ${fmtTemp(ai.aifs.tempMinC ?? day.tempMinC, units)}`
-                                        : '—'}
-                                      {ai.aifs.precipMm != null && ai.aifs.precipMm >= 0.3
-                                        ? ` · ${fmtLiquid(ai.aifs.precipMm, units)}`
-                                        : ' · Dry'}
-                                      {ai.aifs.snowCm != null && ai.aifs.snowCm >= 0.5
-                                        ? ` (${fmtSnow(ai.aifs.snowCm, units)}❄)`
-                                        : ''}
-                                    </span>
-                                  </div>
-                                </div>
+                                )}
                               </>
                             )}
 
@@ -1137,13 +1216,13 @@ export function LocationDrawer(props: LocationDrawerProps) {
                 </div>
               ) : (
                 <div className="alert-empty-box">
-                  <p>5-day forecast unavailable for this point.</p>
+                  <p>10-day forecast unavailable for this point.</p>
                 </div>
               )}
 
               <p className="ai-attribution-note">
-                Google DeepMind WeatherNext 2 (64 runs) + ECMWF AIFS 0.25° (51 runs) via
-                Open-Meteo Ensemble API
+                ECMWF IFS (51) &amp; AIFS (51) · Google DeepMind WeatherNext 2 (64) · DWD ICON
+                (40) · NOAA GEFS (31) · ECCC GEM (21) via Open-Meteo Ensemble API
                 {weather.nwsPeriods && weather.nwsPeriods.length > 0
                   ? ' · Official NWS text'
                   : ''}
