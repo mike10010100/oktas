@@ -984,11 +984,11 @@ export default function FallbackRadarMap(props: FallbackRadarMapProps) {
           title={
             fallbackReason
               ? `2D Safe Mode (${fallbackReason}). Enable WebGL2 for 3D Globe, Wind particles & Pro L2.`
-              : 'WebGL2 is disabled in this browser. Live radar, alerts & 5-day AI forecasts remain active.'
+              : 'WebGL2 is disabled in this browser. Live radar, alerts & 10-day Euro/AI forecasts remain active.'
           }
         >
           <ShieldCheck size={14} className="accent" aria-hidden="true" />
-          <span>2D Safe Mode · WebGL off (radar, alerts &amp; 5-day AI active)</span>
+          <span>2D Safe Mode · WebGL off (radar, alerts &amp; 10-day models active)</span>
           <button
             type="button"
             className="overlay-pill-close"

@@ -126,7 +126,7 @@ export async function fetchPointWeather(
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,pressure_msl,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
     `&minutely_15=precipitation,rain,snowfall,weather_code&forecast_minutely_15=24` +
     `&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,snowfall,weather_code,pressure_msl,wind_speed_10m,wind_direction_10m,temperature_925hPa,relative_humidity_925hPa,wind_speed_925hPa,wind_direction_925hPa,temperature_850hPa,relative_humidity_850hPa,wind_speed_850hPa,wind_direction_850hPa,temperature_700hPa,relative_humidity_700hPa,wind_speed_700hPa,wind_direction_700hPa,temperature_500hPa,relative_humidity_500hPa,wind_speed_500hPa,wind_direction_500hPa,freezing_level_height,cape&forecast_hours=26` +
-    `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max&forecast_days=5&timezone=auto`;
+    `&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max&forecast_days=10&timezone=auto`;
 
   const [omRes, nwsPoint] = await Promise.all([
     fetchWithTimeout(omUrl, { signal }, 10_000)
@@ -272,7 +272,7 @@ export async function fetchPointWeather(
     ? rawDaily.precipitation_probability_max
     : [];
   const dailyWind: unknown[] = Array.isArray(rawDaily.wind_speed_10m_max) ? rawDaily.wind_speed_10m_max : [];
-  const daily: DailyForecastPoint[] = dailyTimes.slice(0, 5).map((date, idx) => ({
+  const daily: DailyForecastPoint[] = dailyTimes.slice(0, 10).map((date, idx) => ({
     date,
     weatherCode: finiteOr(dailyCode[idx], 0),
     tempMaxC: finiteOr(dailyMax[idx], curTempC),

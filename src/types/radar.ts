@@ -411,6 +411,31 @@ export type EnsembleScenarioKind =
   | 'model-divergence'
   | 'high-confidence';
 
+export type EnsembleModelKey =
+  | 'wn2'
+  | 'euro-ifs'
+  | 'euro-aifs'
+  | 'gfs'
+  | 'icon'
+  | 'gem';
+
+export type EnsembleModelFilter = 'all' | EnsembleModelKey;
+
+export interface EnsembleModelDaySummary {
+  id: EnsembleModelKey;
+  label: string;
+  shortLabel: string;
+  kind: 'ai' | 'physics';
+  memberCount: number;
+  tempMaxC: EnsembleQuantiles;
+  tempMinC: EnsembleQuantiles;
+  precipMm: EnsembleQuantiles;
+  snowCm: EnsembleQuantiles;
+  windMaxKmh: EnsembleQuantiles;
+  wetPct: number;
+  snowPct: number;
+}
+
 export interface EnsembleScenarioSignal {
   kind: EnsembleScenarioKind;
   badge: string;
@@ -422,6 +447,14 @@ export interface EnsembleScenarioSignal {
   dryPct?: number;
   snowClusterMedianCm?: number;
   wetClusterMedianMm?: number;
+  /** Exact pair of flagship models driving a cross-model split */
+  divergence?: {
+    metric: 'temp' | 'precip';
+    highLabel: string;
+    highVal: number;
+    lowLabel: string;
+    lowVal: number;
+  };
 }
 
 export interface AiEnsembleDay {
@@ -436,9 +469,11 @@ export interface AiEnsembleDay {
   windMaxKmh: EnsembleQuantiles;
   /** Share of all members predicting >= 0.5 mm liquid-equivalent precip (0..100) */
   wetPct: number;
-  /** Share of all members predicting >= 0.5 cm snowfall (0..100) */
+  /** Share of paired members predicting >= 0.5 cm snowfall (0..100) */
   snowPct: number;
-  /** Per-model medians for side-by-side WeatherNext 2 vs ECMWF AIFS inspection */
+  /** Full per-model ensemble summaries (WeatherNext 2, Euro IFS, Euro AIFS, US GFS, DWD ICON, Canada GEM) */
+  models: Partial<Record<EnsembleModelKey, EnsembleModelDaySummary>>;
+  /** Legacy per-model median aliases for WeatherNext 2 & ECMWF AIFS */
   wn2: {
     tempMaxC: number | null;
     tempMinC: number | null;
@@ -460,6 +495,8 @@ export interface AiEnsembleForecast {
   lon: number;
   fetchedAtMs: number;
   totalMembers: number;
+  modelCount: number;
+  modelCounts: Partial<Record<EnsembleModelKey, number>>;
   wn2Members: number;
   aifsMembers: number;
   headline: string;
