@@ -861,12 +861,19 @@ export function LocationDrawer(props: LocationDrawerProps) {
                       {activeModelSpec && ensemble
                         ? `${activeModelSpec.label} (${ensemble.modelCounts[activeModelSpec.id] ?? 0} runs)`
                         : ensemble
-                          ? `${ensemble.totalMembers}-Run Global Consensus`
+                          ? `Skill-Weighted · ${ensemble.totalMembers} Runs`
                           : 'Global Multi-Model Ensemble'}
                     </span>
                   </span>
                   {ensemble && (
-                    <span className="ai-model-chip">
+                    <span
+                      className="ai-model-chip"
+                      title={
+                        activeModelSpec
+                          ? undefined
+                          : 'Lead-time skill weighted globally: balanced AI + physics Days 1–3, ramping to ~91% WeatherNext 2 + Euro AIFS/IFS by Days 7–10'
+                      }
+                    >
                       {activeModelSpec
                         ? activeModelSpec.kind === 'ai'
                           ? 'AI Model'
@@ -1174,13 +1181,18 @@ export function LocationDrawer(props: LocationDrawerProps) {
                                         className={`ai-model-row ${
                                           modelFilter === m.id ? 'is-selected' : ''
                                         }`}
+                                        title={`${m.label}: ${m.memberCount} ensemble members · ${m.weightPct}% skill weight on ${short}`}
                                       >
                                         <span className="ai-model-name">
                                           <span>{m.label}</span>
                                           <span className={`ai-model-kind is-${m.kind}`}>
                                             {m.kind === 'ai' ? 'AI' : 'PHYS'}
                                           </span>
-                                          <span className="ai-model-cnt">({m.memberCount})</span>
+                                          <span className="ai-model-cnt">
+                                            {modelFilter === 'all'
+                                              ? `${m.weightPct}%`
+                                              : `(${m.memberCount})`}
+                                          </span>
                                         </span>
                                         <span className="ai-model-nums">
                                           {fmtTemp(m.tempMaxC.p50, units)} /{' '}
@@ -1221,8 +1233,8 @@ export function LocationDrawer(props: LocationDrawerProps) {
               )}
 
               <p className="ai-attribution-note">
-                ECMWF IFS (51) &amp; AIFS (51) · Google DeepMind WeatherNext 2 (64) · DWD ICON
-                (40) · NOAA GEFS (31) · ECCC GEM (21) via Open-Meteo Ensemble API
+                Lead-time skill weighted globally: WeatherNext 2 (64) · ECMWF IFS (51) &amp; AIFS
+                (51) · DWD ICON (40) · NOAA GEFS (31) · ECCC GEM (21) via Open-Meteo
                 {weather.nwsPeriods && weather.nwsPeriods.length > 0
                   ? ' · Official NWS text'
                   : ''}

@@ -427,6 +427,8 @@ export interface EnsembleModelDaySummary {
   shortLabel: string;
   kind: 'ai' | 'physics';
   memberCount: number;
+  /** Lead-time-aware skill weight share (0..100%) in this day's global consensus */
+  weightPct: number;
   tempMaxC: EnsembleQuantiles;
   tempMinC: EnsembleQuantiles;
   precipMm: EnsembleQuantiles;

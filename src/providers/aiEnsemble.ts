@@ -1,5 +1,5 @@
 /**
- * Global 10-Day Multi-Model Ensemble Intelligence Engine:
+ * Global 10-Day Skill-Weighted Multi-Model Ensemble Intelligence Engine:
  * Lazily fetches 6 global operational ensembles in ONE free CORS-enabled Open-Meteo call:
  * - Google DeepMind WeatherNext 2 (64 AI runs, 10d)
  * - ECMWF IFS 0.25° "Euro" (51 physics runs, 10d)
@@ -8,6 +8,12 @@
  * - NOAA GEFS / US GFS (31 physics runs, 10d)
  * - ECCC GEM Global (21 Canadian physics runs, 10d)
  * = Up to 258 global ensemble trajectories (Days 1–7) and 218 trajectories (Days 8–10).
+ *
+ * Uses lead-time-aware skill weighting globally:
+ * - Days 1–3: Balanced AI + physics (~44% AI / ~56% Physics) to capture high-res local assimilation
+ *   (with a gentle regional boost for ICON-EU over Europe and GEFS/GEM over North America).
+ * - Days 4–10: Smoothly ramps toward top global medium-range performers (WeatherNext 2, Euro AIFS,
+ *   and Euro IFS reach ~91% combined share by Days 8–10 while keeping GFS & GEM for tail calibration).
  *
  * Zero passive cold-load requests: only queried on demand when inspecting a location's
  * 10-Day Models tab, with 30-minute spatial caching and bounded LRU eviction.
@@ -127,6 +133,134 @@ export function getCachedAiEnsemble(lat: number, lon: number): AiEnsembleForecas
   return hit;
 }
 
+// Lead-time-aware base skill weights (Short-Range Day 1-2 -> Extended-Range Day 7-10)
+// Normalized dynamically across whichever models report valid members on each day.
+const SHORT_RANGE_WEIGHTS: Record<EnsembleModelKey, number> = {
+  wn2: 0.24,
+  'euro-ifs': 0.22,
+  'euro-aifs': 0.20,
+  icon: 0.14,
+  gfs: 0.13,
+  gem: 0.07,
+};
+
+const EXTENDED_RANGE_WEIGHTS: Record<EnsembleModelKey, number> = {
+  wn2: 0.36,
+  'euro-aifs': 0.28,
+  'euro-ifs': 0.23,
+  gfs: 0.06,
+  icon: 0.04,
+  gem: 0.03,
+};
+
+/**
+ * Computes normalized global skill weights per model for a given forecast day (`0..9`)
+ * and coordinate. Works globally everywhere on Earth, with a gentle Days 1–2 regional
+ * assimilation nudge where ICON-EU (Europe) or GEFS/GEM (North America) add local detail.
+ */
+export function computeModelSkillWeights(
+  dayIdx: number,
+  lat: number,
+  lon: number,
+  presentModels: EnsembleModelKey[],
+): Record<EnsembleModelKey, number> {
+  const weights: Record<EnsembleModelKey, number> = {
+    wn2: 0,
+    'euro-ifs': 0,
+    'euro-aifs': 0,
+    gfs: 0,
+    icon: 0,
+    gem: 0,
+  };
+  if (presentModels.length === 0) return weights;
+
+  // Smooth transition: 0.0 at Days 1–2 (dayIdx <= 1) -> 1.0 at Days 7–10 (dayIdx >= 6)
+  const t = Math.max(0, Math.min(1, (dayIdx - 1) / 5));
+  const normLon = ((((lon + 180) % 360) + 360) % 360) - 180;
+  const inEurope = lat >= 34 && lat <= 72 && normLon >= -15 && normLon <= 38;
+  const inNorthAmerica = lat >= 22 && lat <= 72 && normLon >= -168 && normLon <= -50;
+  // Gentle regional assimilation boost fades out cleanly by Day 3
+  const regionalFade = dayIdx <= 1 ? 1 : dayIdx === 2 ? 0.5 : 0;
+
+  let total = 0;
+  for (const id of presentModels) {
+    let w = SHORT_RANGE_WEIGHTS[id] * (1 - t) + EXTENDED_RANGE_WEIGHTS[id] * t;
+    if (regionalFade > 0) {
+      if (inEurope && id === 'icon') w += 0.04 * regionalFade;
+      if (inNorthAmerica && id === 'gfs') w += 0.03 * regionalFade;
+      if (inNorthAmerica && id === 'gem') w += 0.025 * regionalFade;
+    }
+    weights[id] = w;
+    total += w;
+  }
+
+  if (total > 0) {
+    for (const id of presentModels) {
+      weights[id] /= total;
+    }
+  }
+  return weights;
+}
+
+interface WeightedSample {
+  v: number;
+  w: number;
+}
+
+function weightedQuantile(sorted: WeightedSample[], totalW: number, q: number): number {
+  if (sorted.length === 0 || totalW <= 0) return 0;
+  if (sorted.length === 1) return sorted[0].v;
+  let cum = 0;
+  let prevCdf = 0;
+  let prevV = sorted[0].v;
+  for (let i = 0; i < sorted.length; i++) {
+    const { v, w } = sorted[i];
+    const midCdf = (cum + 0.5 * w) / totalW;
+    if (i === 0) {
+      if (q <= midCdf) return v;
+    } else if (q <= midCdf) {
+      const span = midCdf - prevCdf;
+      const frac = span > 1e-12 ? (q - prevCdf) / span : 0.5;
+      return prevV + (v - prevV) * frac;
+    }
+    prevCdf = midCdf;
+    prevV = v;
+    cum += w;
+  }
+  return sorted[sorted.length - 1].v;
+}
+
+function summarizeWeightedDist(samples: WeightedSample[]): EnsembleQuantiles {
+  if (samples.length === 0) {
+    return { p10: 0, p50: 0, p90: 0, mean: 0 };
+  }
+  const sorted = [...samples].sort((a, b) => a.v - b.v);
+  let totalW = 0;
+  let weightedSum = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    totalW += sorted[i].w;
+    weightedSum += sorted[i].v * sorted[i].w;
+  }
+  if (totalW <= 0) {
+    return { p10: 0, p50: 0, p90: 0, mean: 0 };
+  }
+  return {
+    p10: weightedQuantile(sorted, totalW, 0.1),
+    p50: weightedQuantile(sorted, totalW, 0.5),
+    p90: weightedQuantile(sorted, totalW, 0.9),
+    mean: weightedSum / totalW,
+  };
+}
+
+function weightedMedianOrNull(samples: WeightedSample[]): number | null {
+  if (samples.length === 0) return null;
+  const sorted = [...samples].sort((a, b) => a.v - b.v);
+  let totalW = 0;
+  for (let i = 0; i < sorted.length; i++) totalW += sorted[i].w;
+  if (totalW <= 0) return null;
+  return weightedQuantile(sorted, totalW, 0.5);
+}
+
 function quantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   if (sorted.length === 1) return sorted[0];
@@ -150,12 +284,6 @@ function summarizeDist(values: number[]): EnsembleQuantiles {
     p90: quantile(sorted, 0.9),
     mean: sum / sorted.length,
   };
-}
-
-function medianOrNull(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  return quantile(sorted, 0.5);
 }
 
 function collectSeriesByModel(
@@ -309,44 +437,107 @@ interface ModelDayRaw {
   wind: number[];
 }
 
-function classifyDay(dayIdx: number, date: string, perModel: ModelDayRaw[]): AiEnsembleDay {
-  const allMax: number[] = [];
-  const allMin: number[] = [];
-  const allPrecip: number[] = [];
-  const allSnow: number[] = [];
-  const allWind: number[] = [];
+function classifyDay(
+  dayIdx: number,
+  date: string,
+  lat: number,
+  lon: number,
+  perModel: ModelDayRaw[],
+): AiEnsembleDay {
+  const activeEntries = perModel.filter((e) => Math.max(e.max.length, e.precip.length) > 0);
+  const modelWeights = computeModelSkillWeights(
+    dayIdx,
+    lat,
+    lon,
+    activeEntries.map((e) => e.spec.id),
+  );
 
-  let pairedTotal = 0;
-  let rainOnlyCount = 0;
-  let snowCountPaired = 0;
-  let dryPairedCount = 0;
+  const allMax: WeightedSample[] = [];
+  const allMin: WeightedSample[] = [];
+  const allPrecip: WeightedSample[] = [];
+  const allSnow: WeightedSample[] = [];
+  const allWind: WeightedSample[] = [];
+
+  let totalMemberCount = 0;
+  let pairedWeightTotal = 0;
+  let rainOnlyWeight = 0;
+  let snowPairedWeight = 0;
+  let dryPairedWeight = 0;
+
+  let precipWeightTotal = 0;
+  let wetWeight = 0;
+  let heavyWetWeight = 0;
+  let dryWeight = 0;
+  const heavyWetSamples: WeightedSample[] = [];
+  const snowSamples: WeightedSample[] = [];
+  let snowWeightTotal = 0;
+  let snowWeight = 0;
 
   const models: Partial<Record<EnsembleModelKey, EnsembleModelDaySummary>> = {};
 
-  for (const entry of perModel) {
+  for (const entry of activeEntries) {
     const mCount = Math.max(entry.max.length, entry.precip.length);
-    if (mCount === 0) continue;
+    const mWeight = modelWeights[entry.spec.id] || 0;
+    if (mCount === 0 || mWeight <= 0) continue;
+    totalMemberCount += mCount;
 
-    for (let i = 0; i < entry.max.length; i++) allMax.push(entry.max[i]);
-    for (let i = 0; i < entry.min.length; i++) allMin.push(entry.min[i]);
-    for (let i = 0; i < entry.precip.length; i++) allPrecip.push(entry.precip[i]);
-    for (let i = 0; i < entry.snow.length; i++) allSnow.push(entry.snow[i]);
-    for (let i = 0; i < entry.wind.length; i++) allWind.push(entry.wind[i]);
+    const pushWeighted = (target: WeightedSample[], vals: number[]) => {
+      if (vals.length === 0) return;
+      const wPerMember = mWeight / vals.length;
+      for (let i = 0; i < vals.length; i++) {
+        target.push({ v: vals[i], w: wPerMember });
+      }
+    };
+
+    pushWeighted(allMax, entry.max);
+    pushWeighted(allMin, entry.min);
+    pushWeighted(allPrecip, entry.precip);
+    pushWeighted(allSnow, entry.snow);
+    pushWeighted(allWind, entry.wind);
+
+    if (entry.precip.length > 0) {
+      const wp = mWeight / entry.precip.length;
+      for (let i = 0; i < entry.precip.length; i++) {
+        const v = entry.precip[i];
+        precipWeightTotal += wp;
+        if (v >= 0.5) wetWeight += wp;
+        else dryWeight += wp;
+        if (v >= 2.5) {
+          heavyWetWeight += wp;
+          heavyWetSamples.push({ v, w: wp });
+        }
+      }
+    }
+
+    if (entry.snow.length > 0) {
+      const ws = mWeight / entry.snow.length;
+      for (let i = 0; i < entry.snow.length; i++) {
+        const v = entry.snow[i];
+        snowWeightTotal += ws;
+        if (v >= 0.5) {
+          snowWeight += ws;
+          snowSamples.push({ v, w: ws });
+        }
+      }
+    }
 
     // Pair precip & snow strictly within each model so heterogeneous member counts never misalign
     const mPairCount = Math.min(entry.precip.length, entry.snow.length);
     let mSnowCount = 0;
-    for (let i = 0; i < mPairCount; i++) {
-      const p = entry.precip[i];
-      const s = entry.snow[i];
-      pairedTotal++;
-      if (s >= 0.5) {
-        snowCountPaired++;
-        mSnowCount++;
-      } else if (p >= 0.5) {
-        rainOnlyCount++;
-      } else {
-        dryPairedCount++;
+    if (mPairCount > 0) {
+      const wPair = mWeight / mPairCount;
+      for (let i = 0; i < mPairCount; i++) {
+        const p = entry.precip[i];
+        const s = entry.snow[i];
+        pairedWeightTotal += wPair;
+        if (s >= 0.5) {
+          snowPairedWeight += wPair;
+          mSnowCount++;
+        } else if (p >= 0.5) {
+          rainOnlyWeight += wPair;
+        } else {
+          dryPairedWeight += wPair;
+        }
       }
     }
 
@@ -357,6 +548,7 @@ function classifyDay(dayIdx: number, date: string, perModel: ModelDayRaw[]): AiE
       shortLabel: entry.spec.shortLabel,
       kind: entry.spec.kind,
       memberCount: mCount,
+      weightPct: Math.round(mWeight * 100),
       tempMaxC: summarizeDist(entry.max),
       tempMinC: summarizeDist(entry.min),
       precipMm: summarizeDist(entry.precip),
@@ -372,40 +564,35 @@ function classifyDay(dayIdx: number, date: string, perModel: ModelDayRaw[]): AiE
     };
   }
 
-  const tempMaxC = summarizeDist(allMax);
-  const tempMinC = summarizeDist(allMin);
-  const precipMm = summarizeDist(allPrecip);
-  const snowCm = summarizeDist(allSnow);
-  const windMaxKmh = summarizeDist(allWind);
+  const tempMaxC = summarizeWeightedDist(allMax);
+  const tempMinC = summarizeWeightedDist(allMin);
+  const precipMm = summarizeWeightedDist(allPrecip);
+  const snowCm = summarizeWeightedDist(allSnow);
+  const windMaxKmh = summarizeWeightedDist(allWind);
 
-  const memberCount = Math.max(allMax.length, allPrecip.length);
+  const memberCount = totalMemberCount;
   const wn2Summary = models.wn2;
   const aifsSummary = models['euro-aifs'];
   const wn2MemberCount = wn2Summary?.memberCount ?? 0;
   const aifsMemberCount = aifsSummary?.memberCount ?? 0;
 
-  const wetMembers = allPrecip.filter((v) => v >= 0.5);
-  const heavyWetMembers = allPrecip.filter((v) => v >= 2.5);
-  const dryMembers = allPrecip.filter((v) => v < 0.5);
-  const snowMembers = allSnow.filter((v) => v >= 0.5);
-
   const wetPct =
-    allPrecip.length > 0 ? Math.round((wetMembers.length / allPrecip.length) * 100) : 0;
+    precipWeightTotal > 0 ? Math.round((wetWeight / precipWeightTotal) * 100) : 0;
   const dryPct =
-    pairedTotal > 0
-      ? Math.round((dryPairedCount / pairedTotal) * 100)
-      : allPrecip.length > 0
-        ? Math.round((dryMembers.length / allPrecip.length) * 100)
+    pairedWeightTotal > 0
+      ? Math.round((dryPairedWeight / pairedWeightTotal) * 100)
+      : precipWeightTotal > 0
+        ? Math.round((dryWeight / precipWeightTotal) * 100)
         : 0;
   const snowPct =
-    pairedTotal > 0
-      ? Math.round((snowCountPaired / pairedTotal) * 100)
-      : allSnow.length > 0
-        ? Math.round((snowMembers.length / allSnow.length) * 100)
+    pairedWeightTotal > 0
+      ? Math.round((snowPairedWeight / pairedWeightTotal) * 100)
+      : snowWeightTotal > 0
+        ? Math.round((snowWeight / snowWeightTotal) * 100)
         : 0;
   const rainPct =
-    pairedTotal > 0
-      ? Math.round((rainOnlyCount / pairedTotal) * 100)
+    pairedWeightTotal > 0
+      ? Math.round((rainOnlyWeight / pairedWeightTotal) * 100)
       : Math.max(0, wetPct - snowPct);
 
   // Measure cross-model divergence across the 4 flagship global ensembles (Euro IFS, Euro AIFS, WN2, GFS)
@@ -449,11 +636,11 @@ function classifyDay(dayIdx: number, date: string, perModel: ModelDayRaw[]): AiE
 
   // 1. Rain / Snow boundary split
   if (wetPct >= 35 && snowPct >= 15 && rainPct >= 15) {
-    const snowClusterMedianCm = medianOrNull(snowMembers) ?? 0;
+    const snowClusterMedianCm = weightedMedianOrNull(snowSamples) ?? 0;
     scenario = {
       kind: 'rain-snow-split',
       badge: 'Rain/Snow Split',
-      summary: `${snowPct}% of ${memberCount} runs predict snow vs ${rainPct}% rain.`,
+      summary: `${snowPct}% skill-weighted chance of snow vs ${rainPct}% rain across ${memberCount} runs.`,
       snowPct,
       rainPct,
       dryPct,
@@ -465,14 +652,15 @@ function classifyDay(dayIdx: number, date: string, perModel: ModelDayRaw[]): AiE
     wetPct >= 25 &&
     wetPct <= 75 &&
     dryPct >= 22 &&
-    heavyWetMembers.length >= Math.max(12, Math.round(allPrecip.length * 0.22)) &&
-    (medianOrNull(heavyWetMembers) ?? 0) >= 6
+    precipWeightTotal > 0 &&
+    heavyWetWeight / precipWeightTotal >= 0.22 &&
+    (weightedMedianOrNull(heavyWetSamples) ?? 0) >= 6
   ) {
-    const wetClusterMedianMm = medianOrNull(heavyWetMembers) ?? 0;
+    const wetClusterMedianMm = weightedMedianOrNull(heavyWetSamples) ?? 0;
     scenario = {
       kind: 'track-split',
       badge: 'Track Split',
-      summary: `${wetPct}% of ${memberCount} runs bring rain/snow while ${dryPct}% keep it dry.`,
+      summary: `${wetPct}% weighted odds bring rain/snow while ${dryPct}% keep it dry.`,
       wetPct,
       dryPct,
       wetClusterMedianMm,
@@ -680,6 +868,8 @@ export async function fetchAiEnsembleForecast(
         classifyDay(
           idx,
           date,
+          lat,
+          lon,
           seriesByModel.map((m) => ({
             spec: m.spec,
             max: valuesAtDay(m.maxAll, idx),
